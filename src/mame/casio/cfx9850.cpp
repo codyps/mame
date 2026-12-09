@@ -28,7 +28,14 @@ Debugging information:
 #include "emu.h"
 #include "cpu/hcd62121/hcd62121.h"
 #include "emupal.h"
+#include "osdfile.h"
 #include "screen.h"
+
+#include <deque>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <system_error>
 
 
 namespace {
@@ -48,6 +55,10 @@ public:
 	{ }
 
 	void cfx9850(machine_config &config);
+	void ki_force_w(offs_t offset, u8 data);
+
+	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
 
 protected:
 	required_device<hcd62121_cpu_device> m_maincpu;
@@ -60,12 +71,44 @@ private:
 	u16 m_ko;   // KO lines KO1 - KO14
 	u8 m_port;  // PORT lines PORT0 - PORT7 (serial I/O)
 	u8 m_opt;   // OPT lines OPT0 - OPT7 (contrast)
+	u8 m_ki_matrix[12] = { }; // forced keyboard matrix for debugger tests
+	bool m_ki_force = false;
+
+	// Socket-backed test interfaces: raw link bytes on one socket, keyboard
+	// and screen requests on another.  osd_file::open supports the
+	// "socket.host:port" form, including the listening side.
+	osd_file::ptr m_link_socket;
+	osd_file::ptr m_ctrl_socket;
+	bool m_link_connected = false;
+	bool m_ctrl_connected = false;
+	std::deque<u8> m_link_from_host;
+	std::deque<u8> m_link_to_host;
+	u8 m_link_rx_byte = 0;
+	int m_link_rx_bit = 0;
+	bool m_link_rx_active = false;
+	int m_link_rx_latch = 0;
+	int m_svc_rx_latch = 0;
+	u16 m_link_tx_shift = 0;
+	int m_link_tx_count = 0;
+	u8 m_remote_matrix[12] = { };
+	bool m_remote_keys = false;
+	bool m_screen_request = false;
+	u8 m_ctrl_buf[64] = { };
+	u32 m_ctrl_len = 0;
+	emu_timer *m_net_timer = nullptr;
+
+	void net_poll(s32 param);
+	void open_sockets();
+	void send_ctrl(const void *data, u32 len);
+	void pump_link();
+	void pump_ctrl();
 
 	void kol_w(u8 data);
 	void koh_w(u8 data);
 	void port_w(u8 data);
 	void opt_w(u8 data);
 	u8 ki_r();
+	u16 serial_rx_r();
 	u8 port_r();
 	u8 in0_r();
 	void cfx9850_palette(palette_device &palette) const;
@@ -84,6 +127,8 @@ void cfx9850_state::cfx9850_mem(address_map &map)
 	map(0x200000, 0x27ffff).rom().region("bios", 0);
 	map(0x400000, 0x407fff).mirror(0x008000).ram();
 	map(0x600000, 0x6007ff).mirror(0xf800).ram().share("display_ram");
+	// debugger hook: forced keyboard matrix for headless tests
+	map(0xe10000, 0xe1000b).w(FUNC(cfx9850_state::ki_force_w));
 //  map(0xe10000, 0xe1ffff) // some memory mapped i/o???
 }
 
@@ -116,6 +161,29 @@ u8 cfx9850_state::port_r()
 // -------0 PORT0 - display (enable?) related? + CP31
 void cfx9850_state::port_w(u8 data)
 {
+	u32 const pc = m_maincpu->prev_pc();
+	if (pc == 0x2225de || pc == 0x270d7b)
+	{
+		// tx_byte writes one wire bit here: start = 1, data = ~byte,
+		// two stop bits = 0, 12 writes in total.
+		int const bit = (data & 0x10) ? 1 : 0;
+		if (pc == 0x270d7b)
+			m_svc_rx_latch = bit; // the service COM test is a local loopback
+		m_link_tx_shift = (m_link_tx_shift << 1) | bit;
+		m_link_tx_count++;
+		if (m_link_tx_count == 12)
+		{
+			u8 byte = 0;
+			for (int i = 0; i < 8; i++)
+			{
+				int wire = (m_link_tx_shift >> (10 - i)) & 1;
+				byte |= (wire ^ 1) << i;
+			}
+			m_link_to_host.push_back(byte);
+			m_link_tx_shift = 0;
+			m_link_tx_count = 0;
+		}
+	}
 	m_port = data;
 	logerror("PORT is now %02x\n", m_port);
 }
@@ -136,6 +204,257 @@ void cfx9850_state::opt_w(u8 data)
 }
 
 
+void cfx9850_state::ki_force_w(offs_t offset, u8 data)
+{
+	if (offset < 12)
+	{
+		m_ki_matrix[offset] = data;
+		m_ki_force = true;
+	}
+}
+
+
+void cfx9850_state::machine_start()
+{
+	open_sockets();
+	m_net_timer = timer_alloc(FUNC(cfx9850_state::net_poll), this);
+	m_net_timer->adjust(attotime::from_msec(1), 0, attotime::from_msec(1));
+}
+
+
+void cfx9850_state::machine_reset()
+{
+	m_link_from_host.clear();
+	m_link_to_host.clear();
+	m_link_rx_active = false;
+	m_link_rx_bit = 0;
+	m_link_rx_latch = 0;
+	m_link_tx_shift = 0;
+	m_link_tx_count = 0;
+	m_ctrl_len = 0;
+	m_screen_request = false;
+}
+
+
+static std::string cfx_socket_path(char const *env, char const *def)
+{
+	char const *port = std::getenv(env);
+	return std::string("socket.127.0.0.1:") + (port ? port : def);
+}
+
+
+void cfx9850_state::open_sockets()
+{
+	std::uint64_t size = 0;
+	if (!m_link_socket)
+	{
+		auto err = osd_file::open(cfx_socket_path("CFX9850_LINK_PORT", "9850"),
+				OPEN_FLAG_READ | OPEN_FLAG_WRITE | OPEN_FLAG_CREATE, m_link_socket, size);
+		if (err)
+			logerror("cfx9850: link socket: %s\n", err.message());
+	}
+	if (!m_ctrl_socket)
+	{
+		auto err = osd_file::open(cfx_socket_path("CFX9850_CTRL_PORT", "9851"),
+				OPEN_FLAG_READ | OPEN_FLAG_WRITE | OPEN_FLAG_CREATE, m_ctrl_socket, size);
+		if (err)
+			logerror("cfx9850: ctrl socket: %s\n", err.message());
+	}
+}
+
+
+void cfx9850_state::pump_link()
+{
+	if (!m_link_socket)
+		return;
+
+	u8 buf[256];
+	u32 actual = 0;
+	auto err = m_link_socket->read(buf, 0, sizeof(buf), actual);
+	if (!err)
+	{
+		if (actual)
+		{
+			for (u32 i = 0; i < actual; i++)
+				m_link_from_host.push_back(buf[i]);
+		}
+		else if (m_link_connected)
+		{
+			// The peer closed the connection; start listening again.
+			m_link_socket.reset();
+			m_link_connected = false;
+		}
+		else
+		{
+			m_link_connected = true;
+		}
+	}
+	else if (err != std::errc::operation_would_block)
+	{
+		m_link_socket.reset();
+		m_link_connected = false;
+	}
+
+	if (m_link_socket && m_link_connected)
+	{
+		while (!m_link_to_host.empty())
+		{
+			u8 b = m_link_to_host.front();
+			u32 wrote = 0;
+			auto werr = m_link_socket->write(&b, 0, 1, wrote);
+			if (!werr && wrote == 1)
+			{
+				m_link_to_host.pop_front();
+			}
+			else if (werr == std::errc::operation_would_block)
+			{
+				break;
+			}
+			else
+			{
+				m_link_socket.reset();
+				m_link_connected = false;
+				break;
+			}
+		}
+	}
+}
+
+
+void cfx9850_state::pump_ctrl()
+{
+	if (!m_ctrl_socket)
+		return;
+
+	u8 buf[256];
+	u32 actual = 0;
+	auto err = m_ctrl_socket->read(buf, 0, sizeof(buf), actual);
+	if (!err)
+	{
+		if (actual)
+		{
+			for (u32 i = 0; i < actual && m_ctrl_len < sizeof(m_ctrl_buf); i++)
+				m_ctrl_buf[m_ctrl_len++] = buf[i];
+		}
+		else if (m_ctrl_connected)
+		{
+			m_ctrl_socket.reset();
+			m_ctrl_connected = false;
+		}
+		else
+		{
+			m_ctrl_connected = true;
+		}
+	}
+	else if (err != std::errc::operation_would_block)
+	{
+		m_ctrl_socket.reset();
+		m_ctrl_connected = false;
+	}
+
+	while (m_ctrl_len)
+	{
+		u8 type = m_ctrl_buf[0];
+		if (type == 'K')
+		{
+			if (m_ctrl_len < 13)
+				break;
+			std::memcpy(m_remote_matrix, m_ctrl_buf + 1, 12);
+			m_remote_keys = true;
+			std::memmove(m_ctrl_buf, m_ctrl_buf + 13, m_ctrl_len - 13);
+			m_ctrl_len -= 13;
+		}
+		else if (type == 'R')
+		{
+			m_remote_keys = false;
+			std::memset(m_remote_matrix, 0, sizeof(m_remote_matrix));
+			std::memmove(m_ctrl_buf, m_ctrl_buf + 1, m_ctrl_len - 1);
+			m_ctrl_len--;
+		}
+		else if (type == 'S')
+		{
+			m_screen_request = true;
+			std::memmove(m_ctrl_buf, m_ctrl_buf + 1, m_ctrl_len - 1);
+			m_ctrl_len--;
+		}
+		else if (type == 'T')
+		{
+			machine().schedule_hard_reset();
+			std::memmove(m_ctrl_buf, m_ctrl_buf + 1, m_ctrl_len - 1);
+			m_ctrl_len--;
+		}
+		else if (type == 'W')
+		{
+			// Wake from the power-off loop, as AC/ON does.
+			m_maincpu->set_pc(0x20006d);
+			std::memmove(m_ctrl_buf, m_ctrl_buf + 1, m_ctrl_len - 1);
+			m_ctrl_len--;
+		}
+		else if (type == 'M')
+		{
+			// M + 3-byte address + 2-byte length -> 'M' + bytes.
+			if (m_ctrl_len < 6)
+				break;
+			u32 addr = (u32(m_ctrl_buf[1]) << 16) | (u32(m_ctrl_buf[2]) << 8) | m_ctrl_buf[3];
+			u32 len = m_ctrl_buf[4] | (u32(m_ctrl_buf[5]) << 8);
+			u8 reply[1 + 0x400];
+			reply[0] = 'M';
+			if (len > 0x400)
+				len = 0x400;
+			auto space = &m_maincpu->space(AS_PROGRAM);
+			for (u32 i = 0; i < len; i++)
+				reply[1 + i] = space->read_byte(addr + i);
+			send_ctrl(reply, 1 + len);
+			std::memmove(m_ctrl_buf, m_ctrl_buf + 6, m_ctrl_len - 6);
+			m_ctrl_len -= 6;
+		}
+		else if (type == 'Q')
+		{
+			machine().schedule_exit();
+			std::memmove(m_ctrl_buf, m_ctrl_buf + 1, m_ctrl_len - 1);
+			m_ctrl_len--;
+		}
+		else
+		{
+			std::memmove(m_ctrl_buf, m_ctrl_buf + 1, m_ctrl_len - 1);
+			m_ctrl_len--;
+		}
+	}
+}
+
+
+void cfx9850_state::send_ctrl(void const *data, u32 len)
+{
+	if (!m_ctrl_socket || !m_ctrl_connected)
+		return;
+	u32 actual = 0;
+	auto err = m_ctrl_socket->write(data, 0, len, actual);
+	if (err && err != std::errc::operation_would_block)
+	{
+		m_ctrl_socket.reset();
+		m_ctrl_connected = false;
+	}
+}
+
+
+void cfx9850_state::net_poll(s32 param)
+{
+	open_sockets();
+	pump_link();
+	pump_ctrl();
+}
+
+
+u16 cfx9850_state::serial_rx_r()
+{
+	if (m_link_from_host.empty())
+		return 0xffff;
+	u8 byte = m_link_from_host.front();
+	m_link_from_host.pop_front();
+	return byte;
+}
+
+
 u8 cfx9850_state::ki_r()
 {
 	u8 data = 0;
@@ -144,7 +463,12 @@ u8 cfx9850_state::ki_r()
 	{
 		if (BIT(m_ko, i))
 		{
-			data |= m_ko_port[i]->read();
+			if (m_remote_keys)
+				data |= m_remote_matrix[i];
+			else if (m_ki_force)
+				data |= m_ki_matrix[i];
+			else
+				data |= m_ko_port[i]->read();
 		}
 	}
 
@@ -154,14 +478,53 @@ u8 cfx9850_state::ki_r()
 
 u8 cfx9850_state::in0_r()
 {
-	// battery level?
-	// bit4 -> if reset CPU keeps restarting (several unknown instructions before jumping to 0)
-	//         perhaps a battery present check?
-	// bit 5 -> 0 = low battery
+	// The link receiver samples IN0 bit 2.  The calculator's wire is
+	// inverted (start = 1, data = ~byte, stop = 0), so present that here.
+	u32 pc = m_maincpu->prev_pc();
 
-	// --XX ---- VDET
-	// ---- -X-- data-in
-	return 0x30 & ~ 0x00;
+	if (pc == 0x22277f)
+	{
+		if (!m_link_rx_active)
+		{
+			if (!m_link_from_host.empty())
+			{
+				m_link_rx_byte = m_link_from_host.front();
+				m_link_from_host.pop_front();
+				m_link_rx_active = true;
+				m_link_rx_bit = 0;
+				m_link_rx_latch = 1;
+				return 0x30 | 0x04;
+			}
+			m_link_rx_latch = 0;
+			return 0x30;
+		}
+		return 0x30 | 0x04;
+	}
+	if (pc == 0x22279e)
+	{
+		if (m_link_rx_active)
+		{
+			int bit = ((m_link_rx_byte >> m_link_rx_bit) & 1) ^ 1;
+			m_link_rx_bit++;
+			if (m_link_rx_bit == 8)
+				m_link_rx_active = false;
+			m_link_rx_latch = bit;
+			return 0x30 | (bit ? 0x04 : 0);
+		}
+		return 0x30 | (m_link_rx_latch ? 0x04 : 0);
+	}
+	if (pc == 0x2228ec)
+	{
+		m_link_rx_latch = 0;
+		m_link_rx_active = false;
+		return 0x30;
+	}
+	if (pc == 0x270d8b)
+	{
+		// The service COM Check is a local TX->RX loopback.
+		return 0x30 | (m_svc_rx_latch ? 0x04 : 0);
+	}
+	return 0x30 | (m_link_rx_latch ? 0x04 : 0);
 }
 
 
@@ -268,6 +631,16 @@ void cfx9850_state::cfx9850_palette(palette_device &palette) const
 
 u32 cfx9850_state::screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
 {
+	if (m_screen_request && m_ctrl_connected && m_ctrl_socket)
+	{
+		u8 pkt[1 + 0x800];
+		pkt[0] = 'S';
+		for (int i = 0; i < 0x800; i++)
+			pkt[1 + i] = m_display_ram[i];
+		send_ctrl(pkt, sizeof(pkt));
+		m_screen_request = false;
+	}
+
 	u16 offset = 0;
 
 	for (int i = 0; i < 16; i++)
@@ -305,6 +678,7 @@ void cfx9850_state::cfx9850(machine_config &config)
 	m_maincpu->ki_cb().set(FUNC(cfx9850_state::ki_r));
 	m_maincpu->port_r_cb().set(FUNC(cfx9850_state::port_r));
 	m_maincpu->in0_cb().set(FUNC(cfx9850_state::in0_r));
+	m_maincpu->serial_rx_cb().set(FUNC(cfx9850_state::serial_rx_r));
 
 	screen_device &screen(SCREEN(config, "screen", SCREEN_TYPE_LCD));
 	screen.set_refresh_hz(60);
@@ -339,6 +713,11 @@ void cfx9850gb_state::cfx9850gb_mem(address_map &map)
 	map(0x400000, 0x40f7ff).ram();
 	map(0x40f800, 0x40ffff).ram().share("display_ram");
 	map(0x410000, 0x41ffff).ram();
+	// the CPU-ROM factory test 00:0754 jumps to 60:0000; the display RAM is
+	// mirrored there on the base map and on hardware
+	map(0x600000, 0x6007ff).mirror(0xf800).ram().share("display_ram");
+	// debugger hook: forced keyboard matrix for headless tests
+	map(0xe10000, 0xe1000b).w(FUNC(cfx9850_state::ki_force_w));
 //  map(0xe10000, 0xe1ffff) // some memory mapped i/o???
 }
 

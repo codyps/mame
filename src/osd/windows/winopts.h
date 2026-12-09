@@ -20,6 +20,7 @@
 // performance options
 #define WINOPTION_PRIORITY                  "priority"
 #define WINOPTION_PROFILE                   "profile"
+#define WINOPTION_HEADLESS                  "headless"
 
 // video options
 #define WINOPTION_ATTACH_WINDOW             "attach_window"
@@ -131,6 +132,7 @@ public:
 	// performance options
 	int priority() const { return int_value(WINOPTION_PRIORITY); }
 	int profile() const { return int_value(WINOPTION_PROFILE); }
+	bool headless() const { return bool_value(WINOPTION_HEADLESS); }
 
 	// video options
 	const char *attach_window() const { return value(WINOPTION_ATTACH_WINDOW); }

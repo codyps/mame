@@ -19,6 +19,11 @@ public:
 	auto port_r_cb() { return m_port_r_cb.bind(); }
 	auto in0_cb() { return m_in0_cb.bind(); }
 	auto input_flag_cb() { return m_input_flag_cb.bind(); }
+	auto serial_rx_cb() { return m_serial_rx_cb.bind(); }
+
+	u32 pc() const { return (m_cseg << 16) | m_ip; }
+	u32 prev_pc() const { return m_prev_pc; }
+	void set_pc(u32 pc) { m_cseg = pc >> 16; m_ip = pc & 0xffff; }
 
 protected:
 	enum
@@ -89,6 +94,7 @@ private:
 	u8 op_popb();
 	u16 op_popw();
 	void set_reg(u8 i, u8 val) { m_reg[i] = val; /*logerror("R%02X = %02x @ %06X\n", i, val, (m_cseg << 16) | m_ip);*/ }
+	void serial_rx_poll();
 	void timer_elapsed();
 
 	address_space_config m_program_config;
@@ -125,6 +131,13 @@ private:
 	u8 m_temp2[0x10];
 	u32 m_rtemp;
 
+	// Serial block receiver (instruction 0x8E).
+	bool m_serial_rx_busy;
+	int m_serial_rx_left;
+	u32 m_serial_rx_ptr;
+	u8 m_serial_rx_sum;
+	bool m_serial_rx_skip_first;
+
 	u32 m_debugger_temp;
 
 	address_space *m_program;
@@ -139,6 +152,7 @@ private:
 	devcb_read8 m_port_r_cb;
 	devcb_read8 m_in0_cb;
 	devcb_read8 m_input_flag_cb;
+	devcb_read16 m_serial_rx_cb;
 };
 
 

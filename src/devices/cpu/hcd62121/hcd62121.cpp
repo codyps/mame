@@ -87,7 +87,12 @@ hcd62121_cpu_device::hcd62121_cpu_device(const machine_config &mconfig, const ch
 	, m_port_r_cb(*this, 0)
 	, m_in0_cb(*this, 0)
 	, m_input_flag_cb(*this, 0)
+	, m_serial_rx_cb(*this, 0xffff)
 {
+	m_serial_rx_busy = false;
+	m_serial_rx_left = 0;
+	m_serial_rx_ptr = 0;
+	m_serial_rx_sum = 0;
 }
 
 device_memory_interface::space_config_vector hcd62121_cpu_device::memory_space_config() const
@@ -595,6 +600,11 @@ void hcd62121_cpu_device::device_reset()
 	m_time = 0;
 	m_time_op = 0;
 	m_unk_f5 = 0;
+	m_serial_rx_busy = false;
+	m_serial_rx_left = 0;
+	m_serial_rx_ptr = 0;
+	m_serial_rx_sum = 0;
+	m_serial_rx_skip_first = true;
 	m_cycles_until_timeout = 0;
 	m_is_timer_started = false;
 	m_is_timer_irq_enabled = false;
@@ -936,10 +946,51 @@ void hcd62121_cpu_device::timer_elapsed()
 	}
 }
 
+void hcd62121_cpu_device::serial_rx_poll()
+{
+	if (!m_serial_rx_busy)
+		return;
+
+	while (m_serial_rx_left > 0)
+	{
+		u16 rx = m_serial_rx_cb();
+		if (rx == 0xffff)
+			return;
+
+		m_serial_rx_left--;
+		set_reg(0x08, u8(rx));
+		if (m_serial_rx_skip_first)
+		{
+			// The first byte is the 0x3A packet marker.
+			m_serial_rx_skip_first = false;
+		}
+		else
+		{
+			m_serial_rx_sum += u8(rx);
+			// The last byte is the checksum: summed, not stored.
+			if (m_serial_rx_left > 0)
+			{
+				m_program->write_byte(m_serial_rx_ptr, u8(rx));
+				m_serial_rx_ptr = (m_serial_rx_ptr & 0xff0000) | ((m_serial_rx_ptr + 1) & 0xffff);
+			}
+		}
+	}
+
+	m_lar = m_serial_rx_ptr & 0xffff;
+	set_reg(0x03, 0x00);
+	set_reg(0x19, m_serial_rx_sum);
+	set_reg(0x09, m_reg[0x09] | 0x02);
+	m_serial_rx_busy = false;
+}
+
+
 void hcd62121_cpu_device::execute_run()
 {
 	do
 	{
+		if (m_serial_rx_busy)
+			serial_rx_poll();
+
 		if (m_ki_cb() != 0 && m_input_flag_cb() == 0)
 		{
 			m_is_timer_wait_elapsed = true;
@@ -1715,7 +1766,23 @@ void hcd62121_cpu_device::execute_run()
 
 		case 0x8E:      /* unk_8E */
 			{
-				logerror("%02x:%04x: unimplemented instruction %02x encountered\n", m_cseg, m_ip-1, op);
+				// The on-chip serial receiver.  It receives a block of R0A/R0B
+				// bytes into LAR (R0D/R0E) at DS (R0F), accumulating the byte
+				// sum in R19 and leaving the last byte in R08; R03 reports any
+				// frame/overrun error and R09 bit 1 says the block is done.
+				// It is asynchronous: the bytes are taken from the interface
+				// as they arrive (serial_rx_poll), so the firmware's own
+				// keyboard/timeout loop still runs while it waits.
+				if (!m_serial_rx_busy)
+				{
+					m_serial_rx_left = m_reg[0x0a] | (m_reg[0x0b] << 8);
+					m_serial_rx_ptr = (u32(m_dseg) << 16) | m_lar;
+					m_serial_rx_sum = 0;
+					m_serial_rx_skip_first = true;
+					m_serial_rx_busy = true;
+					serial_rx_poll();
+				}
+
 				if (m_unk_f5 == 0xd0)
 				{
 					/*

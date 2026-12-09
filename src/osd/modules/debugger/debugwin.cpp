@@ -158,6 +158,15 @@ void debugger_windows::init_debugger(running_machine &machine)
 
 void debugger_windows::wait_for_debugger(device_t &device, bool firststop)
 {
+	// -headless: no debugger UI and no message loop.  The debugger core's
+	// wait loop still calls process_source_file(), so -debugscript commands
+	// run; interactive input is simply not available.
+	if (m_machine->options().bool_value("headless"))
+	{
+		m_waiting_for_debugger = false;
+		return;
+	}
+
 	// create a console window
 	if (!m_main_console)
 	{

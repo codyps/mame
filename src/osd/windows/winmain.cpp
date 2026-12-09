@@ -204,6 +204,21 @@ int main(int argc, char *argv[])
 #endif // defined(_UCRT)
 
 	std::vector<std::string> args = osd_get_command_line(argc, argv);
+
+	// -headless detaches from (or closes) the console window so nothing
+	// is shown.  -log/-debuglog still write to files.
+	bool headless = false;
+	for (auto const &arg : args)
+	{
+		if (arg == "-headless" || arg == "--headless")
+		{
+			headless = true;
+			break;
+		}
+	}
+	if (headless)
+		FreeConsole();
+
 	bool const is_console = !win_is_gui_application() && !is_double_click_start(args.size());
 
 	// use small output buffers on non-TTYs (i.e. pipes)
@@ -332,11 +347,22 @@ windows_osd_interface::~windows_osd_interface()
 
 void windows_osd_interface::init(running_machine &machine)
 {
+	auto &options = downcast<windows_options &>(machine.options());
+
+	// headless: no game window and no console.  A -debug run keeps the
+	// Windows debugger module so -debugscript still works, but no
+	// debugger window is created (debugwin.cpp).
+	if (options.headless())
+	{
+		options.set_value(OSDOPTION_VIDEO, "none", OPTION_PRIORITY_MAXIMUM);
+		options.set_value(OSDOPTION_SOUND, "none", OPTION_PRIORITY_MAXIMUM);
+		FreeConsole();
+	}
+
 	// call our parent
 	osd_common_t::init(machine);
 
 	const char *stemp;
-	auto &options = downcast<windows_options &>(machine.options());
 
 	// determine if we are benchmarking, and adjust options appropriately
 	int bench = options.bench();
